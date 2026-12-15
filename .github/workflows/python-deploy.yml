@@ -106,8 +106,19 @@ jobs:
         uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7.0.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          default_bump: ${{ inputs.bump_type || 'patch' }}
+          default_bump: patch
+          # Set only on manual runs. Without it the action skips (empty
+          # new_version) when the commit is already tagged.
+          force_bump: ${{ inputs.bump_type }}
           dry_run: true
+
+      - name: Require a Version
+        # The action succeeds even when it skips versioning, which would push
+        # an image reporting version "local" over the latest tag.
+        if: steps.tag_version.outputs.new_version == ''
+        run: |
+          echo "::error::No new version was calculated (no new commits since the last tag?). Use a manual run to force a bump."
+          exit 1
 
       - name: Extract Docker Metadata
         id: meta
@@ -190,7 +201,9 @@ jobs:
         uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7.0.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          default_bump: ${{ inputs.bump_type || 'patch' }}
+          # Must match the bump inputs in build-push so the tag equals the image version.
+          default_bump: patch
+          force_bump: ${{ inputs.bump_type }}
 
       - name: Create GitHub Release
         if: |
