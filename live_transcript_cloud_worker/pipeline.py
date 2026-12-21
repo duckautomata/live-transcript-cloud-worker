@@ -5,7 +5,11 @@ Ordering rules (docs/01, docs/06):
 - Line IDs are a strict gapless sequence assigned from local state.
 - At most one in-flight POST /line per channel, submission is serialised.
 - A 409 means the server disagrees; the only recovery is a full /sync.
-- Media for line N is enqueued only after /line N returned.
+- Media for line N is enqueued only after /line N returned. Media for a line
+  that did not land is parked and released to the uploader as soon as a later
+  /line or /sync shows the server holds the line. After the stream's last
+  line there is no later /line, so a pipeline that ends with the server
+  behind sends one final /sync.
 
 Transcription requests, by contrast, are pure and can overlap. The pipeline
 keeps up to ``transcription.concurrency`` provider calls in flight and
@@ -58,6 +62,11 @@ class StreamPipeline:
         self.transcriber = transcriber
         self.uploader = uploader
         self.queue: asyncio.Queue[Chunk | None] = asyncio.Queue(maxsize=CHUNK_QUEUE_SIZE)
+        # True while the server may lack some of this stream's lines: a /line
+        # that never landed, or a 409 whose /sync failed. Media parked by an
+        # earlier run of the same stream (a capture or worker restart) counts
+        # too, since its lines may still be missing.
+        self._server_behind = bool(state.parked_media(state.stream_id))
 
     async def emit(self, chunk: Chunk) -> None:
         """Capture-side entry point; blocks when the queue is full so
@@ -135,6 +144,55 @@ class StreamPipeline:
                 stranded = self.queue.get_nowait()
                 if stranded is not None:
                     stranded.path.unlink(missing_ok=True)
+        # Only after a normal end: a cancelled pipeline skips this, and its
+        # parked media waits on disk for the stream's next line. Contained
+        # like _submit: an escape would skip the watcher's deactivate.
+        try:
+            await self._final_resync()
+        except Exception:
+            logger.exception("[%s] final resync failed unexpectedly", self.streamer.key)
+
+    async def _final_resync(self) -> None:
+        """Repair the server's copy once more if the last lines never landed.
+
+        Repairs normally ride on the next line's 409, but the stream's last
+        line has no next line: without this the server would keep the gap,
+        and the media parked for those lines would be discarded when the next
+        stream starts.
+        """
+        if not self._server_behind or not self.state.transcript:
+            return
+        logger.warning(
+            "[%s] capture ended with the server missing lines; resyncing full state (%d lines)",
+            self.streamer.key,
+            len(self.state.transcript),
+        )
+        through = self.state.next_line_id - 1
+        if await self.server.sync(self.streamer.key, self.state.sync_payload()):
+            self._server_behind = False
+            self._release_parked(through)
+            return
+        parked = len(self.state.parked_media(self.state.stream_id))
+        logger.error(
+            "[%s] final resync failed; the server stays behind until this stream's next line lands%s",
+            self.streamer.key,
+            f" ({parked} parked media file(s) wait for it)" if parked else "",
+        )
+
+    def _release_parked(self, through_line_id: int) -> None:
+        """Hand parked media of lines the server now holds to the uploader."""
+        released = self.state.release_parked_media(self.state.stream_id, through_line_id)
+        if not released:
+            return
+        logger.info(
+            "[%s] lines %d-%d reached the server; uploading their %d parked media file(s)",
+            self.streamer.key,
+            released[0].line_id,
+            released[-1].line_id,
+            len(released),
+        )
+        for media in released:
+            self.uploader.enqueue(self.streamer.key, media.stream_id, media.line_id, media.path)
 
     async def _transcribe(self, chunk: Chunk) -> list[Segment]:
         started = time.monotonic()
@@ -193,6 +251,7 @@ class StreamPipeline:
                 chunk.key,
                 line.id,
             )
+        self._server_behind = not delivered
 
         if chunk.lag_from is not None:
             # A stamp from the stream's clock (see Chunk.lag_from): measure the
@@ -213,24 +272,33 @@ class StreamPipeline:
             measured_from,
         )
 
-        wants_media = chunk.media_type is not MediaType.NONE and chunk.stream_id == self.state.stream_id
-        if wants_media:
-            try:
-                queued = self.state.enqueue_media(chunk.stream_id, line.id, chunk.path)
-            except OSError as exc:
-                logger.warning("[%s] could not queue media for line %d: %s", chunk.key, line.id, exc)
-            else:
-                if delivered:
-                    self.uploader.enqueue(self.streamer.key, chunk.stream_id, line.id, queued)
-                else:
-                    # Media for line N may only be uploaded after /line N
-                    # landed (docs/06 invariant 4). The file stays parked in
-                    # the durable queue; the boot-time rescan uploads it
-                    # once a sync has repaired the server's transcript.
-                    logger.info(
-                        "[%s] parking media for undelivered line %d in the durable queue",
-                        chunk.key,
-                        line.id,
-                    )
-        else:
+        same_stream = chunk.stream_id == self.state.stream_id
+        if delivered and same_stream:
+            # The server now holds every line up to this one: /line is only
+            # accepted as the next ID after the server's last, and a /sync
+            # carries the whole transcript. Released before this line's own
+            # media so uploads stay in line order.
+            self._release_parked(line.id)
+
+        wants_media = chunk.media_type is not MediaType.NONE and same_stream
+        if not wants_media:
             chunk.path.unlink(missing_ok=True)
+            return
+        if not delivered:
+            # Media for line N may only be uploaded after /line N landed
+            # (docs/06 invariant 4); uploading it earlier costs the server an
+            # ffmpeg run and storage writes, then a rejection. Parked durably
+            # until a later /line or /sync shows the server holds the line.
+            try:
+                self.state.park_media(chunk.stream_id, line.id, chunk.path)
+            except OSError as exc:
+                logger.warning("[%s] could not park media for line %d: %s", chunk.key, line.id, exc)
+            else:
+                logger.info("[%s] parking media for undelivered line %d until the server holds it", chunk.key, line.id)
+            return
+        try:
+            queued = self.state.enqueue_media(chunk.stream_id, line.id, chunk.path)
+        except OSError as exc:
+            logger.warning("[%s] could not queue media for line %d: %s", chunk.key, line.id, exc)
+            return
+        self.uploader.enqueue(self.streamer.key, chunk.stream_id, line.id, queued)

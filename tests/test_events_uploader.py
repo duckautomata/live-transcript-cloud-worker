@@ -133,9 +133,14 @@ async def test_uploader_round_robin_across_channels(tmp_path):
 
 async def test_uploader_rescan_reenqueues_disk_queue(tmp_path):
     config = make_config(tmp_path)
-    state = ChannelState("chan", tmp_path / "tmp" / "chan")
-    (state.queue_dir / "abc__000004.ts").write_bytes(b"x")
-    (state.queue_dir / "abc__000002.ts").write_bytes(b"x")
+    root = tmp_path / "tmp" / "chan"
+    (root / "queue").mkdir(parents=True)
+    (root / "queue" / "abc__000004.ts").write_bytes(b"x")
+    (root / "queue" / "abc__000002.ts").write_bytes(b"x")
+    # Parked: its line may not be on the server, so the rescan leaves it to
+    # the pipeline (uploading it would only make the server reject it).
+    (root / "queue" / "abc__000005.parked.ts").write_bytes(b"x")
+    state = ChannelState("chan", root)
     server = RecordingServer()
     uploader = MediaUploader(config, server)
     assert uploader.rescan({"chan": state}) == 2
@@ -144,6 +149,7 @@ async def test_uploader_rescan_reenqueues_disk_queue(tmp_path):
     await uploader.stop()
     # Ordered by line id.
     assert [u[2] for u in server.uploads] == [2, 4]
+    assert (root / "queue" / "abc__000005.parked.ts").exists()
 
 
 async def test_uploader_missing_file_skipped(tmp_path):

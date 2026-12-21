@@ -211,7 +211,7 @@ ends without producing anything the reason is on disk:
 These files are trimmed to their most recent ~256 KB once they grow past
 512 KB.
 
-## Reliability behaviour
+## Reliability behavior
 
 - Retry classification per the spec: network/5xx/429 retry with exponential
   backoff + jitter (`Retry-After` honoured); 400/403 never retried; 404 retried
@@ -223,7 +223,19 @@ These files are trimmed to their most recent ~256 KB once they grow past
   (`youtube_timeline_state.json`), so a restart continues from the next
   segment instead of replaying lines.
 - Media uploads run in a channel-fair pool, never block line submission, and
-  survive restarts (the queue directory is rescanned at boot).
+  survive restarts (the queue directory is rescanned at boot). Starting the
+  next stream does not drop the previous stream's queued uploads; uploads
+  still queued from any stream before that are deleted then (and counted in
+  a warning), so media the server keeps refusing cannot pile up forever.
+- The server can only attach media to a line it holds, so media for a line
+  that did not reach it (`/line` gave up, or the `409`'s `/sync` failed) is
+  parked on disk (`queue/*.parked.ts`) rather than uploaded or deleted. It is
+  uploaded as soon as a later `/line` or `/sync` shows the server has the
+  line, and it waits out worker restarts (the boot rescan skips it). A
+  capture that ends with the server still missing lines sends one final
+  `/sync`, which also repairs the transcript's tail. Parked media is
+  discarded only when the next stream starts, since the transcript needed to
+  repair the server is reset then.
 - Live-edge capture has a stall watchdog (`stale_threshold.ytdlp_seconds`);
   the YouTube timeline rebuilds a connection that stops advancing and paces
   its yt-dlp runs. The heartbeat runs independently of everything so a
@@ -300,8 +312,10 @@ uv run pytest
 Contract tests cover the server-facing invariants (gapless IDs, 409→sync,
 retry classification, events cursor echoing, restart ack semantics), state
 crash-recovery, provider response parsing/retryability and the plugin
-registry, pipeline ordering, probe classification and watcher scheduling,
-config validation, real-ffmpeg audio extraction, end-to-end capture
+registry, pipeline ordering, parked media (release after a repair, the
+final resync, restarts and stream rotation), probe classification and
+watcher scheduling, config validation, real-ffmpeg audio extraction,
+end-to-end capture
 (real ffmpeg segmenting driven by a scripted fake yt-dlp, including the
 stall watchdog and stop-flush paths), watcher strategy routing, and the
 YouTube timeline: segment parsing and clock unwrapping, chunk assembly,

@@ -4,7 +4,9 @@ Layout under ``tmp/{key}/``:
 
     meta.json                    stream metadata (atomic)
     transcript.jsonl             append-only log, one JSON record per line (docs/07 §2)
-    queue/                       pending media uploads: {stream_id}__{line_id:06d}.ts
+    queue/                       pending media uploads: {stream_id}__{line_id:06d}.ts,
+                                 and media parked until its line reaches the
+                                 server: {stream_id}__{line_id:06d}.parked.ts
     segments/                    capture work dirs, one per capture run: live-edge
                                  segments, YouTube timeline chunks (transient)
     ytdlp.log                    live-edge yt-dlp/ffmpeg stderr, tail-truncated
@@ -39,6 +41,12 @@ from .models import Line, MediaType
 logger = logging.getLogger(__name__)
 
 _QUEUE_FILE_RE = re.compile(r"^(?P<stream_id>[A-Za-z0-9_-]+)__(?P<line_id>\d+)\.ts$")
+# Media whose line the server has not acknowledged. The distinct name keeps it
+# out of the boot rescan: /media for a line the server lacks makes it run
+# ffmpeg and write to storage before rejecting the upload, and the uploader
+# then drops the file for good.
+_PARKED_FILE_RE = re.compile(r"^(?P<stream_id>[A-Za-z0-9_-]+)__(?P<line_id>\d+)\.parked\.ts$")
+_PARKED_SUFFIX = ".parked.ts"
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -108,11 +116,15 @@ class ChannelState:
         self.media_type: MediaType = MediaType.NONE
         self.is_live: bool = False
         self.transcript: list[Line] = []
+        # Parked media, mirrored in memory so the per-line release check costs
+        # nothing on the happy path (nothing parked).
+        self._parked: list[PendingMedia] = []
 
         self.root.mkdir(parents=True, exist_ok=True)
         self.queue_dir.mkdir(exist_ok=True)
         self.segments_dir.mkdir(exist_ok=True)
         self._load()
+        self._parked = self._scan_queue(_PARKED_FILE_RE)
 
     # ---------------------------------------------------------------- meta
 
@@ -210,7 +222,11 @@ class ChannelState:
     # ------------------------------------------------------------- streams
 
     def start_new_stream(self, stream_id: str, title: str, start_time: int, media_type: MediaType) -> None:
-        """Reset everything for a different stream ID (docs/02 activate rules)."""
+        """Reset everything for a different stream ID (docs/02 activate rules).
+
+        Upload-ready media of the previous stream survives: see purge_media_queue.
+        """
+        previous = self.stream_id
         self.stream_id = stream_id
         self.stream_title = title
         self.start_time = str(start_time)
@@ -219,7 +235,9 @@ class ChannelState:
         self.transcript = []
         with open(self._transcript_path, "wb"):
             pass  # truncate
-        self.purge_media_queue()
+        # No previous stream (lost metadata): nothing says what is stale, so
+        # every upload stays.
+        self.purge_media_queue(keep_stream_id=previous or None)
         self.save_meta()
 
     def refresh_stream(self, title: str, start_time: int) -> None:
@@ -259,25 +277,42 @@ class ChannelState:
 
     # ------------------------------------------------------------- media
 
+    def _queue_path(self, stream_id: str, line_id: int) -> Path:
+        return self.queue_dir / f"{stream_id}__{line_id:06d}.ts"
+
     def enqueue_media(self, stream_id: str, line_id: int, src: Path) -> Path:
         """Move a finished chunk file into the durable upload queue.
+
+        Only for a line the server has acknowledged: anything in the upload
+        queue is uploaded, at the latest by the next boot's rescan.
 
         A rename on the same filesystem is atomic: a crash leaves either the
         source or the queued file, never a half file.
         """
-        dest = self.queue_dir / f"{stream_id}__{line_id:06d}.ts"
+        dest = self._queue_path(stream_id, line_id)
         os.replace(src, dest)
         return dest
 
-    def pending_media(self) -> list[PendingMedia]:
-        """Queued uploads, ordered by line ID. Ignores foreign/.tmp files."""
+    def park_media(self, stream_id: str, line_id: int, src: Path) -> Path:
+        """Move a chunk whose line the server has not acknowledged into the
+        queue directory under a parked name (atomic, like enqueue_media).
+
+        It stays there, across restarts, until release_parked_media hands it
+        to the upload queue once the line is on the server.
+        """
+        dest = self.queue_dir / f"{stream_id}__{line_id:06d}{_PARKED_SUFFIX}"
+        os.replace(src, dest)
+        self._parked.append(PendingMedia(stream_id=stream_id, line_id=line_id, path=dest))
+        return dest
+
+    def _scan_queue(self, pattern: re.Pattern[str]) -> list[PendingMedia]:
         found: list[PendingMedia] = []
         try:
             entries = list(self.queue_dir.iterdir())
         except OSError:
             return found
         for path in entries:
-            m = _QUEUE_FILE_RE.match(path.name)
+            m = pattern.match(path.name)
             if not m:
                 continue
             found.append(
@@ -290,13 +325,94 @@ class ChannelState:
         found.sort(key=lambda p: p.line_id)
         return found
 
-    def purge_media_queue(self) -> None:
-        """Drop queued media; it belongs to a stream the server rotated past."""
+    def pending_media(self) -> list[PendingMedia]:
+        """Queued uploads, ordered by line ID. Ignores parked, foreign and
+        .tmp files."""
+        return self._scan_queue(_QUEUE_FILE_RE)
+
+    def parked_media(self, stream_id: str | None = None) -> list[PendingMedia]:
+        """Parked media (optionally only one stream's), ordered by line ID."""
+        return sorted(
+            (p for p in self._parked if stream_id is None or p.stream_id == stream_id),
+            key=lambda p: p.line_id,
+        )
+
+    def release_parked_media(self, stream_id: str, through_line_id: int) -> list[PendingMedia]:
+        """Move ``stream_id``'s parked media for lines up to ``through_line_id``
+        into the upload queue and return it, ordered by line ID.
+
+        The caller has just learned that the server holds every line up to
+        ``through_line_id``, so uploading this media is now safe (docs/06
+        invariant 4) and the caller must hand the result to the uploader.
+        """
+        if not self._parked:
+            return []
+        released: list[PendingMedia] = []
+        kept: list[PendingMedia] = []
+        for parked in self._parked:
+            if parked.stream_id != stream_id or parked.line_id > through_line_id:
+                kept.append(parked)
+                continue
+            dest = self._queue_path(parked.stream_id, parked.line_id)
+            try:
+                os.replace(parked.path, dest)
+            except FileNotFoundError:
+                continue  # removed behind our back; nothing left to upload
+            except OSError as exc:
+                logger.warning("[%s] could not release parked media %s: %s", self.key, parked.path, exc)
+                kept.append(parked)
+                continue
+            released.append(PendingMedia(stream_id=parked.stream_id, line_id=parked.line_id, path=dest))
+        self._parked = kept
+        released.sort(key=lambda p: p.line_id)
+        return released
+
+    def purge_media_queue(self, keep_stream_id: str | None = None) -> None:
+        """Clear out what a new stream makes undeliverable.
+
+        Parked media can only become uploadable through a /sync carrying its
+        stream's transcript, and start_new_stream is discarding that
+        transcript, so it goes, along with anything else that isn't an upload.
+        Upload-ready media of ``keep_stream_id`` - the stream just ended -
+        stays: its line is on the server, which keeps past streams, and the
+        uploader (or the next boot's rescan) still owns it. Deleting it would
+        lose the tail of a stream whose uploads are still queued or backing
+        off when the next stream starts.
+
+        Upload-ready media of any older stream goes. It has had a whole
+        stream's time to upload and has not, so the server keeps refusing it
+        for later; kept, every stream would leave a little more on the disk
+        and in the next boot's rescan, for good. With ``keep_stream_id`` None
+        every upload-ready file stays.
+        """
+        discarded = 0
+        stale = 0
         for path in self.queue_dir.iterdir():
+            ready = _QUEUE_FILE_RE.match(path.name)
+            if ready and (keep_stream_id is None or ready.group("stream_id") == keep_stream_id):
+                continue
             try:
                 path.unlink()
             except OSError as exc:
                 logger.warning("[%s] could not purge %s: %s", self.key, path, exc)
+                continue
+            if ready:
+                stale += 1
+            elif _PARKED_FILE_RE.match(path.name):
+                discarded += 1
+        if discarded:
+            logger.warning(
+                "[%s] discarded %d parked media file(s) of the previous stream: their lines never reached the server",
+                self.key,
+                discarded,
+            )
+        if stale:
+            logger.warning(
+                "[%s] discarded %d media file(s) of streams before the previous one: they never uploaded",
+                self.key,
+                stale,
+            )
+        self._parked = []
 
     def clear_segments_dir(self) -> None:
         """Remove leftover transient segments from previous capture sessions.

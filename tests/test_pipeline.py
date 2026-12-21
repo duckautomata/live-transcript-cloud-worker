@@ -21,6 +21,7 @@ class FakeServer:
         self.lines = []  # (stream_id, wire) in arrival order
         self.syncs = []
         self.line_results: list[LineResult] = []
+        self.sync_results: list[bool] = []  # per call, then sync_ok
         self.sync_ok = True
 
     async def post_line(self, channel, stream_id, line):
@@ -31,6 +32,8 @@ class FakeServer:
 
     async def sync(self, channel, payload):
         self.syncs.append(payload)
+        if self.sync_results:
+            return self.sync_results.pop(0)
         return self.sync_ok
 
 
@@ -99,6 +102,8 @@ async def test_lines_are_gapless_and_ordered(tmp_path):
     assert state.next_line_id == 5
     # Timestamps are ints derived from chunk starts.
     assert [wire["timestamp"] for _, wire in server.lines] == [1000, 1006, 1012, 1018, 1024]
+    # Every line landed, so the end of the stream costs no /sync.
+    assert server.syncs == []
 
 
 async def test_conflict_triggers_full_sync_and_continues(tmp_path):

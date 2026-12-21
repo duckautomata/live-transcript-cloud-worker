@@ -7,8 +7,10 @@ streamed from disk into the multipart body.
 File lifecycle: deleted on success and on server rejection (bounded-drop,
 docs/04), but **kept and requeued with backoff when the server is
 unreachable**, docs/06 requires that a server outage never destroys queued
-media; the disk queue is bounded by the stream itself and is purged on
-stream rotation.
+media. A new stream does not purge the upload queue (its lines are on the
+server, which keeps past streams); only media parked for undelivered lines,
+which never reaches this pool until the pipeline releases it, is discarded
+then.
 
 Everything runs on one event loop; the synchronous queue bookkeeping needs
 no locking, only a wakeup Event for idle workers.
@@ -71,14 +73,22 @@ class MediaUploader:
 
     def rescan(self, states: dict[str, ChannelState]) -> int:
         """Re-enqueue media files left on disk by a previous run, ordered by
-        line ID per channel; round-robin scheduling interleaves channels."""
+        line ID per channel; round-robin scheduling interleaves channels.
+
+        Parked media is left alone: its line may not be on the server, and
+        the stream's pipeline releases it once a /line or /sync shows it is.
+        """
         total = 0
+        parked = 0
         for key, state in states.items():
             for pending in state.pending_media():
                 self.enqueue(key, pending.stream_id, pending.line_id, pending.path)
                 total += 1
+            parked += len(state.parked_media())
         if total:
             logger.info("re-enqueued %d media files from a previous run", total)
+        if parked:
+            logger.info("%d parked media file(s) wait for their lines to reach the server", parked)
         return total
 
     def _next_job(self) -> _Job | None:
@@ -128,7 +138,7 @@ class MediaUploader:
         try:
             size = job.path.stat().st_size
         except OSError:
-            return  # purged by a stream rotation; nothing to do
+            return  # gone from disk (removed by hand); nothing to do
         started = time.monotonic()
         result = await self.server.upload_media(job.key, job.stream_id, job.line_id, job.path)
         elapsed_ms = (time.monotonic() - started) * 1000
