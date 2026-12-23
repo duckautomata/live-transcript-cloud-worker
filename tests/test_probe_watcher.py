@@ -619,6 +619,9 @@ class RestartStubServer:
         self.deleted.append(url)
         return True
 
+    async def start_failed(self, key, reason):
+        return True  # no other worker to take the channel
+
 
 def make_restart_watcher(
     tmp_path,

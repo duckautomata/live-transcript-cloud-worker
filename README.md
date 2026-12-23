@@ -25,6 +25,7 @@ Credentials come from the config file or environment variables (env wins):
 
 ```
 LT_SERVER_API_KEY       server.apiKey
+LT_WORKER_NAME          server.worker_name
 DEEPGRAM_API_KEY        transcription.deepgram.api_key
 CLOUDFLARE_API_TOKEN    transcription.cloudflare.api_token   (Workers AI template)
 CLOUDFLARE_ACCOUNT_ID   transcription.cloudflare.account_id
@@ -34,7 +35,8 @@ Every provider receives the chunk audio as 16 kHz mono WAV extracted by ffmpeg,
 the same decode pass that measures the chunk's exact duration, which drives the
 timestamp math. Silence legitimately produces an empty line (line IDs must stay
 gapless). If every provider fails on a chunk, the line is still emitted with no
-segments so the sequence never gaps.
+segments so the sequence never gaps, except at the very start of a stream (see
+[Sharing channels with other workers](#sharing-channels-with-other-workers)).
 
 ### Adding a new provider
 
@@ -78,6 +80,9 @@ uv run main.py                              # or: uv run main.py dev.yaml
 - `server.enabled: false`, local mode: no server calls; transcripts append to
   `tmp/{key}/transcript.text`. The easiest way to validate provider credentials
   and capture on your machine.
+- `server.worker_name`, this worker's name on the server. Set it on every worker
+  before two of them list the same channel (see
+  [Sharing channels with other workers](#sharing-channels-with-other-workers)).
 - `server.cookies`, passes `--cookies <file>` (Netscape format, project root)
   to yt-dlp. **Needed in datacenters**, where YouTube blocks anonymous
   downloads; leave disabled when running from a residential IP. Twitch never
@@ -210,6 +215,35 @@ ends without producing anything the reason is on disk:
 
 These files are trimmed to their most recent ~256 KB once they grow past
 512 KB.
+
+## Sharing channels with other workers
+
+Several workers can list the same channel. The server gives it to one of them
+at a time, and the rest stand by as backups: they neither probe nor capture it.
+For this every worker needs its own `server.worker_name`. Which worker a channel
+prefers is set on the server, in its config or on its admin pages (see "Worker
+Assignment" in the live-transcript-server README).
+
+A stream belongs to the worker whose first line the server accepts, until it
+ends. Until then it can still go to a backup, so this worker:
+
+- tells the server that it cannot start a stream while its YouTube cookies are
+  dead. The heartbeat reports the cookies too, so the channel's next streams go
+  to another worker until they are replaced.
+- holds back the first lines of a stream until one chunk was transcribed,
+  instead of sending empty ones. After 3 failures it tells the server that it
+  cannot start the stream, and stops. Another worker gets it; if none can take
+  it, the server marks it as offline and alerts you. A stream that starts muted
+  is no failure: silence has nothing to transcribe, so its lines are sent at once.
+- goes on trying if the transcription provider is only down (timeouts, HTTP 429
+  and 5xx, but not a bad key or an empty account) and no other worker can take
+  the stream. The server gives it one more `startTimeoutSeconds` for that. The
+  lines held back in the meantime are then sent, those that failed without text.
+- stops a capture without lines when the server gives the channel to another
+  worker, and stops any capture whose writes the server refuses with 423.
+
+Without a `worker_name` the worker behaves as before, and must not share a
+channel with another one. Update the server before the workers.
 
 ## Reliability behavior
 

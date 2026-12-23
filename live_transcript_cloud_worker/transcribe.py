@@ -33,6 +33,11 @@ class TranscriptionService:
     still emitted so line IDs stay gapless (docs/03).
     """
 
+    # Why the last chunk could not be transcribed, and whether that may pass by
+    # itself: a provider is down, as opposed to a bad key or no credits left.
+    last_error = ""
+    last_error_temporary = False
+
     def __init__(self, config: TranscriptionConfig) -> None:
         self._config = config
         timeout = httpx.Timeout(
@@ -56,11 +61,15 @@ class TranscriptionService:
     async def transcribe(self, wav: bytes) -> list[RelativeSegment] | None:
         """Returns segments (possibly empty for silence), or None when every
         provider failed and the chunk's audio could not be transcribed."""
+        errors: list[TranscriptionError] = []
         for provider in self._providers:
             try:
                 return await self._with_retries(provider, wav)
             except TranscriptionError as exc:
                 logger.error("%s gave up on chunk: %s", provider.name, exc)
+                errors.append(exc)
+        self.last_error = "; ".join(str(exc)[:200] for exc in errors)
+        self.last_error_temporary = any(exc.retryable for exc in errors)
         return None
 
     async def _with_retries(self, provider: Any, wav: bytes) -> list[RelativeSegment]:

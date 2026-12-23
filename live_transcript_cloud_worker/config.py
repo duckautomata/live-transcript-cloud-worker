@@ -6,6 +6,7 @@ provider (Cloudflare Workers AI or Deepgram), so no GPU settings exist.
 
 Secrets may come from the YAML or from environment variables (env wins):
     LT_SERVER_API_KEY       -> server.apiKey
+    LT_WORKER_NAME          -> server.worker_name
     DEEPGRAM_API_KEY        -> transcription.deepgram.api_key
     CLOUDFLARE_API_TOKEN    -> transcription.cloudflare.api_token
     CLOUDFLARE_ACCOUNT_ID   -> transcription.cloudflare.account_id
@@ -14,6 +15,7 @@ Secrets may come from the YAML or from environment variables (env wins):
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +26,8 @@ import yaml
 
 from .models import MediaType, valid_stream_id
 from .providers import get_provider_class, registered_names
+
+_WORKER_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class ConfigError(Exception):
@@ -88,6 +92,10 @@ class StaleThresholdConfig:
 class ServerConfig:
     api_key: str = ""
     url: str = ""
+    # This worker's name, unique among the workers of one server: how the
+    # server tells them apart when they share channels. Empty = unnamed, which
+    # is only safe when no other worker lists the same channels.
+    worker_name: str = ""
     enabled: bool = True
     # Target chunk/line duration: live-edge's ffmpeg -segment_time; the
     # YouTube timeline closes each chunk at the segment boundary nearest it.
@@ -254,6 +262,7 @@ def load_config(config_path: Path, base_dir: Path | None = None) -> Config:
     known_server_keys = {
         "apiKey",
         "url",
+        "worker_name",
         "enabled",
         "buffer_size_seconds",
         "media_upload_concurrency",
@@ -269,6 +278,7 @@ def load_config(config_path: Path, base_dir: Path | None = None) -> Config:
     server = ServerConfig(
         api_key=os.environ.get("LT_SERVER_API_KEY") or str(srv.get("apiKey") or ""),
         url=str(srv.get("url") or "").rstrip("/"),
+        worker_name=os.environ.get("LT_WORKER_NAME") or str(srv.get("worker_name") or ""),
         enabled=bool(srv.get("enabled", True)),
         buffer_size_seconds=_number(srv, "buffer_size_seconds", 6.0, float, "server"),
         media_upload_concurrency=_number(srv, "media_upload_concurrency", 3, int, "server"),
@@ -371,6 +381,8 @@ def _validate(config: Config) -> None:
             problems.append(f"server.url must be an absolute http(s) URL, got {server.url!r}")
         if not server.api_key:
             problems.append("server.apiKey (or LT_SERVER_API_KEY) is required when server.enabled")
+    if server.worker_name and not _WORKER_NAME_RE.fullmatch(server.worker_name):
+        problems.append(f"server.worker_name (or LT_WORKER_NAME) must be 1-64 letters, digits, '-' or '_', got {server.worker_name!r}")
     if server.buffer_size_seconds <= 0:
         problems.append("server.buffer_size_seconds must be > 0")
     if not (0 <= server.events_polling.wait_seconds <= 60):

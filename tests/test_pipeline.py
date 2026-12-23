@@ -146,15 +146,12 @@ async def test_media_type_none_deletes_chunk_files(tmp_path):
 
 
 async def test_transcription_failure_still_emits_line(tmp_path):
-    class NoneTranscriber:
-        async def transcribe(self, wav):
-            return None
-
-    pipeline, state, server, _ = build(tmp_path, transcriber=NoneTranscriber())
-    await run_pipeline(pipeline, [make_chunk(tmp_path, 0)])
-    assert len(server.lines) == 1
-    assert server.lines[0][1]["segments"] == []
-    assert state.next_line_id == 1
+    # Once a stream has a line, that is. Before: tests/test_assignments.py.
+    transcriber = FakeTranscriber(results={2: None})
+    pipeline, state, server, _ = build(tmp_path, transcriber=transcriber)
+    await run_pipeline(pipeline, [make_chunk(tmp_path, i) for i in range(3)])
+    assert [len(wire["segments"]) for _, wire in server.lines] == [1, 0, 1]
+    assert state.next_line_id == 3
 
 
 async def test_transcriptions_overlap_but_submission_is_ordered(tmp_path):

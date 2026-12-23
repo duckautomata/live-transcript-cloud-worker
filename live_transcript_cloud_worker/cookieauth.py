@@ -49,6 +49,12 @@ _ROTATED_RE = re.compile(r"YouTube account cookies are no longer valid")
 # restart window cannot raise an alarm on its own.
 CONSECUTIVE_TO_ALARM = 3
 
+# How long a dead jar is reported to the server without a new probe. A worker
+# whose cookies are dead is given no channel a healthy worker can take, so it
+# makes no probes that could show the jar works again; past this it asks for
+# another try. A jar that was replaced is noticed at once (see reported).
+REPORT_DEAD_JAR_FOR_SECONDS = 6 * 3600.0
+
 
 class CookieAuth(StrEnum):
     NA = "na"  # cookies not in play here (Twitch, or cookies disabled)
@@ -87,6 +93,9 @@ class CookieAuthTracker:
         self.since = int(time.time())
         self.reason = ""
         self._bad_streak = 0
+        # When the last probe reported on the jar, and which jar it was.
+        self._observed_at = 0.0
+        self._observed_jar = 0
 
     @property
     def degraded(self) -> bool:
@@ -99,9 +108,19 @@ class CookieAuthTracker:
         """
         return self.state in (CookieAuth.ABSENT, CookieAuth.ROTATED)
 
-    def observe(self, auth: CookieAuth) -> None:
+    def reported(self, jar_generation: int) -> tuple[CookieAuth, str]:
+        """The state and reason to put in the heartbeat: the tracker's own,
+        except that a dead jar which was replaced since the last probe, or not
+        probed for REPORT_DEAD_JAR_FOR_SECONDS, is not known to be dead."""
+        if self.degraded and (jar_generation != self._observed_jar or time.time() - self._observed_at > REPORT_DEAD_JAR_FOR_SECONDS):
+            return CookieAuth.NA, ""
+        return self.state, self.reason
+
+    def observe(self, auth: CookieAuth, jar_generation: int = 0) -> None:
         if auth is CookieAuth.NA:
             return
+        self._observed_at = time.time()
+        self._observed_jar = jar_generation
         if auth is CookieAuth.OK:
             self._bad_streak = 0
             self._transition(CookieAuth.OK, "")

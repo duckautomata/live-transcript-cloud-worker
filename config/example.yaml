@@ -2,10 +2,17 @@
 # Copy to config/config.yaml (or run `uv run main.py <name>.yaml`).
 # Secrets may instead come from env vars:
 #   LT_SERVER_API_KEY, DEEPGRAM_API_KEY, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+# LT_WORKER_NAME sets server.worker_name the same way.
 
 server:
   # Shared worker credential, sent as X-API-Key on every request.
   apiKey: ""
+
+  # This worker's name on the server, unique among your workers: 1-64 letters,
+  # digits, '-' or '_'. Needed for two workers to list the same channel: the
+  # server gives each channel to one of them and keeps the others as backups.
+  # Which one is preferred is set on the server.
+  worker_name: ""
 
   # Base URL of live-transcript-server.
   url: https://example.com

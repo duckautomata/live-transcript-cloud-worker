@@ -3,6 +3,9 @@
 Ordering rules (docs/01, docs/06):
 
 - Line IDs are a strict gapless sequence assigned from local state.
+- Nothing is sent before one chunk of the stream was transcribed. The first
+  line makes the stream this worker's until it ends, so empty lines from a
+  provider that is down would keep a backup worker from taking it.
 - At most one in-flight POST /line per channel, submission is serialised.
 - A 409 means the server disagrees; the only recovery is a full /sync.
 - Media for line N is enqueued only after /line N returned. Media for a line
@@ -25,6 +28,7 @@ import contextlib
 import logging
 import math
 import time
+from dataclasses import replace
 
 from .audio import pcm_to_wav
 from .config import Config, StreamerConfig
@@ -39,6 +43,10 @@ logger = logging.getLogger(__name__)
 CHUNK_QUEUE_SIZE = 32
 QUEUE_WARN_DEPTH = 10
 LINE_LATENCY_WARN_SECONDS = 20.0
+
+# Chunks in a row that could not be transcribed, with no line sent yet, before
+# the server is told this worker cannot start the stream.
+FAILURES_TO_GIVE_UP = 3
 
 _END = None  # queue sentinel
 
@@ -67,6 +75,14 @@ class StreamPipeline:
         # earlier run of the same stream (a capture or worker restart) counts
         # too, since its lines may still be missing.
         self._server_behind = bool(state.parked_media(state.stream_id))
+        # Chunks held back until one is transcribed, None once that is over.
+        # A stream that already has lines went through it before.
+        self._held: list[tuple[Chunk, list[Segment]]] | None = None if state.transcript else []
+        # The server holds a line of this stream from us: it is ours for good.
+        self.landed = bool(state.transcript)
+        # The stream is not ours: the server says so, or it cannot be started
+        # here. Nothing more is sent.
+        self.refused = False
 
     async def emit(self, chunk: Chunk) -> None:
         """Capture-side entry point; blocks when the queue is full so
@@ -113,7 +129,7 @@ class StreamPipeline:
                 chunk, task = item
                 try:
                     segments = await task
-                    await self._submit(chunk, segments)
+                    await self._deliver(chunk, segments)
                 except asyncio.CancelledError:
                     task.cancel()
                     chunk.path.unlink(missing_ok=True)
@@ -144,6 +160,8 @@ class StreamPipeline:
                 stranded = self.queue.get_nowait()
                 if stranded is not None:
                     stranded.path.unlink(missing_ok=True)
+            for chunk, _ in self._held or []:
+                chunk.path.unlink(missing_ok=True)
         # Only after a normal end: a cancelled pipeline skips this, and its
         # parked media waits on disk for the stream's next line. Contained
         # like _submit: an escape would skip the watcher's deactivate.
@@ -160,7 +178,7 @@ class StreamPipeline:
         and the media parked for those lines would be discarded when the next
         stream starts.
         """
-        if not self._server_behind or not self.state.transcript:
+        if not self._server_behind or not self.state.transcript or self.refused:
             return
         logger.warning(
             "[%s] capture ended with the server missing lines; resyncing full state (%d lines)",
@@ -194,17 +212,19 @@ class StreamPipeline:
         for media in released:
             self.uploader.enqueue(self.streamer.key, media.stream_id, media.line_id, media.path)
 
-    async def _transcribe(self, chunk: Chunk) -> list[Segment]:
+    async def _transcribe(self, chunk: Chunk) -> list[Segment] | None:
+        """The chunk's segments, empty for silence; None when it could not be
+        transcribed."""
         started = time.monotonic()
         relative = await self.transcriber.transcribe(pcm_to_wav(chunk.pcm))
         elapsed = time.monotonic() - started
         if relative is None:
             logger.error(
-                "[%s] chunk at %d could not be transcribed by any provider; emitting empty line",
+                "[%s] chunk at %d could not be transcribed by any provider",
                 chunk.key,
                 int(chunk.audio_start_time),
             )
-            relative = []
+            return None
         logger.debug(
             "[%s] transcribed %.1fs chunk in %.2fs (%d segments)",
             chunk.key,
@@ -218,6 +238,42 @@ class StreamPipeline:
             if text:
                 segments.append(Segment(timestamp=math.floor(chunk.audio_start_time + rel_start), text=text))
         return segments
+
+    async def _deliver(self, chunk: Chunk, segments: list[Segment] | None) -> None:
+        """Submit a chunk's line, or hold it back while nothing of the stream
+        has been transcribed yet. A chunk that failed is an empty line.
+
+        A worker that cannot start the stream gives it up. The one exception is
+        a transcription service that is down while no other worker can take the
+        stream: the server then leaves it here for a while, in case the service
+        comes back."""
+        if self.refused:
+            chunk.path.unlink(missing_ok=True)
+            return
+        if self._held is None:
+            await self._submit(chunk, segments or [])
+            return
+        self._held.append((replace(chunk, pcm=b""), segments or []))
+        if segments is None:
+            if len(self._held) < FAILURES_TO_GIVE_UP:
+                return
+            reason, temporary = self.transcriber.last_error, self.transcriber.last_error_temporary
+            logger.error("[%s] cannot start %s: %s", chunk.key, chunk.stream_id, reason)
+            ours = await self.server.start_failed(self.streamer.key, f"transcription is failing: {reason}", temporary)
+            if ours and temporary:
+                return
+            if ours is not None:
+                self.refused = True
+                for held_chunk, _ in self._held:
+                    held_chunk.path.unlink(missing_ok=True)
+                self._held = []
+                return
+        held, self._held = self._held, None
+        for held_chunk, held_segments in held:
+            if self.refused:
+                held_chunk.path.unlink(missing_ok=True)
+                continue
+            await self._submit(held_chunk, held_segments)
 
     async def _submit(self, chunk: Chunk, segments: list[Segment]) -> None:
         """Append locally, POST, recover from 409 via full /sync, then hand
@@ -251,7 +307,13 @@ class StreamPipeline:
                 chunk.key,
                 line.id,
             )
+        if result is LineResult.REFUSED:
+            logger.warning("[%s] stream %s is another worker's; stopping its capture", chunk.key, chunk.stream_id)
+            self.refused = True
+            chunk.path.unlink(missing_ok=True)
+            return
         self._server_behind = not delivered
+        self.landed = self.landed or delivered
 
         if chunk.lag_from is not None:
             # A stamp from the stream's clock (see Chunk.lag_from): measure the
