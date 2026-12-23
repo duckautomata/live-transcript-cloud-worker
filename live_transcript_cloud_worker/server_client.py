@@ -10,6 +10,8 @@ Retry classification (docs/06, "Retry policy summary"):
     429                         retry, honouring Retry-After
     400 / 403 / 404             permanent (except 404 on /media)
     409 on /line                not a retry, the caller must /sync
+    423                         another worker's channel or stream: permanent,
+                                and recorded in ``assignments``
     200 / 204 / 208             success
 """
 
@@ -25,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from .assignments import Assignments
 from .config import Config
 from .models import Line, MediaType
 
@@ -41,6 +44,7 @@ BACKOFF_CAP = 30.0
 class LineResult(Enum):
     OK = "ok"
     CONFLICT = "conflict"  # 409: caller must POST /sync with full state
+    REFUSED = "refused"  # 423: the stream is another worker's; stop capturing it
     FAILED = "failed"  # exhausted retries or permanent error; do not resend
 
 
@@ -90,10 +94,18 @@ def _backoff(attempt: int, retry_after: str | None = None) -> float:
 class ServerClient:
     """Talks to the real server. See LocalClient for server.enabled: false."""
 
-    def __init__(self, config: Config, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        transport: httpx.AsyncBaseTransport | None = None,
+        assignments: Assignments | None = None,
+    ) -> None:
         self.config = config
+        self.assignments = assignments or Assignments()
         base = config.server.url
         headers = {"X-API-Key": config.server.api_key}
+        if config.server.worker_name:
+            headers["X-Worker-ID"] = config.server.worker_name
         self._client = httpx.AsyncClient(base_url=base, headers=headers, timeout=DEFAULT_TIMEOUT, transport=transport)
         self._longpoll = httpx.AsyncClient(base_url=base, headers=headers, transport=transport)
 
@@ -112,13 +124,15 @@ class ServerClient:
         success: tuple[int, ...] = (200, 204, 208),
         passthrough: tuple[int, ...] = (),
         retry_404: bool = False,
+        channel: str = "",
         **kwargs: Any,
     ) -> httpx.Response | None:
         """Issue a request with the docs/06 retry classification.
 
         Returns the response when its status is in ``success`` or
         ``passthrough`` (caller handles it), or None when the request
-        permanently failed / exhausted its retries.
+        permanently failed / exhausted its retries. ``channel`` is the
+        channel a 423 is about.
         """
         last_error: str = ""
         started = time.monotonic()
@@ -138,8 +152,13 @@ class ServerClient:
                 continue
 
             status = response.status_code
+            if status == 423 and channel:
+                self.assignments.note(channel, False)
             if status in success or status in passthrough:
                 return response
+            if status == 423:
+                logger.info("%s %s refused: %s", method, path, response.text[:200].strip())
+                return None
             if status == 403:
                 logger.error("%s %s -> 403; check server.apiKey", method, path)
                 return None
@@ -175,7 +194,7 @@ class ServerClient:
             "startTime": str(start_time),
             "mediaType": media_type.value,
         }
-        response = await self._request("POST", f"/{channel}/activate", params=params, attempts=5)
+        response = await self._request("POST", f"/{channel}/activate", params=params, attempts=5, channel=channel)
         return response is not None
 
     async def deactivate(self, channel: str, stream_id: str) -> bool:
@@ -192,16 +211,19 @@ class ServerClient:
             f"/{channel}/line/{stream_id}",
             json=line.to_wire(),
             attempts=5,
-            passthrough=(409,),
+            passthrough=(409, 423),
+            channel=channel,
         )
         if response is None:
             return LineResult.FAILED
         if response.status_code == 409:
             return LineResult.CONFLICT
+        if response.status_code == 423:
+            return LineResult.REFUSED
         return LineResult.OK
 
     async def sync(self, channel: str, payload: dict[str, Any]) -> bool:
-        response = await self._request("POST", f"/{channel}/sync", json=payload, attempts=4, timeout=SYNC_TIMEOUT)
+        response = await self._request("POST", f"/{channel}/sync", json=payload, attempts=4, timeout=SYNC_TIMEOUT, channel=channel)
         return response is not None
 
     async def upload_media(self, channel: str, stream_id: str, line_id: int, path: Path) -> MediaResult:
@@ -301,12 +323,16 @@ class ServerClient:
         collapsing a transport failure onto [] blinds the channel until the
         next fallback refresh.
         """
-        response = await self._request("GET", f"/{channel}/incoming", attempts=2)
+        response = await self._request("GET", f"/{channel}/incoming", attempts=2, channel=channel)
         if response is None:
             return None
         try:
-            return list(response.json().get("urls") or [])
-        except (ValueError, TypeError):
+            body = response.json()
+            urls = list(body.get("urls") or [])
+            if isinstance(body.get("assigned"), bool):
+                self.assignments.note(channel, body["assigned"])
+            return urls
+        except (ValueError, TypeError, AttributeError):
             # The server answered, it just answered badly; that is not a
             # reason to believe the queue is empty either.
             logger.error("[%s] /incoming returned an unparseable body", channel)
@@ -319,9 +345,37 @@ class ServerClient:
             params={"url": url},
             attempts=2,
             success=(204,),
-            passthrough=(404,),
+            passthrough=(404, 423),
+            channel=channel,
         )
-        return response is not None  # 404 = already gone = success
+        # 404 = already gone, 423 = another worker's to remove: done either way.
+        return response is not None
+
+    async def start_failed(self, channel: str, reason: str, temporary: bool = False) -> bool | None:
+        """Say this worker cannot start the channel's live stream, so that a
+        backup gets it now rather than when our time for the first line runs
+        out. ``temporary`` says that the trouble may pass by itself: with no
+        other worker to take the stream, the server then leaves it here for a
+        while. Returns whether the channel is still ours, or None when the
+        server is from before assignments and has no backups."""
+        response = await self._request(
+            "POST",
+            f"/{channel}/start_failed",
+            json={"reason": reason[:300], "temporary": temporary},
+            attempts=2,
+            passthrough=(404, 405),
+            channel=channel,
+        )
+        if response is not None:
+            if response.status_code in (404, 405):
+                return None
+            try:
+                assigned = response.json().get("assigned")
+            except (ValueError, AttributeError):
+                assigned = None
+            if isinstance(assigned, bool):
+                self.assignments.note(channel, assigned)
+        return self.assignments.assigned(channel)
 
     async def get_restart(self, channel: str) -> bool:
         # Two attempts, not one: this is only ever called after /events has
@@ -343,9 +397,10 @@ class ServerClient:
             f"/{channel}/restart",
             attempts=3,
             success=(200, 204),
-            passthrough=(404,),
+            passthrough=(404, 423),
+            channel=channel,
         )
-        return response is not None  # 404 = nothing pending = success
+        return response is not None  # 404 = nothing pending, 423 = not ours: success
 
     async def post_status(
         self,
@@ -365,10 +420,21 @@ class ServerClient:
             body["cookie_reason"] = cookie_reason
         try:
             response = await self._client.post("/status", json=body)
-            if response.status_code != 200:
-                logger.warning("/status -> HTTP %s", response.status_code)
         except httpx.HTTPError as exc:
             logger.warning("/status failed: %s", exc)
+            return
+        if response.status_code != 200:
+            logger.warning("/status -> HTTP %s", response.status_code)
+            return
+        # The answer says which channels are ours. An older server answers in
+        # plain text, which says nothing.
+        try:
+            channels = response.json()["channels"]
+            told = {key: channels[key]["assigned"] for key in keys if key in channels}
+        except (ValueError, TypeError, KeyError):
+            return
+        for key, assigned in told.items():
+            self.assignments.note(key, bool(assigned))
 
     async def server_version(self) -> dict[str, str] | None:
         try:
@@ -386,6 +452,7 @@ class LocalClient:
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self.assignments = Assignments()  # nobody to share with: every channel is ours
         self._starts: dict[str, int] = {}
 
     def _path(self, channel: str) -> Path:
@@ -428,6 +495,9 @@ class LocalClient:
 
     async def delete_incoming(self, channel: str, url: str) -> bool:
         return True
+
+    async def start_failed(self, channel: str, reason: str, temporary: bool = False) -> bool | None:
+        return None
 
     async def get_restart(self, channel: str) -> bool:
         return False

@@ -4,6 +4,8 @@ One long-poll covers every channel; signals fan out to the watchers:
 
 - ``incoming`` is edge-triggered on the queue's newest received_at, the
   returned cursor MUST be echoed back or it re-fires forever.
+- ``assignment``: the channel was given to this worker or taken from it. It
+  says that something changed, not what, so the queue is read for the answer.
 - ``restart`` is level-triggered until the DELETE ack lands, so a non-empty
   response is followed by a 1 s sleep to keep a failing ack from becoming a
   hot loop.
@@ -71,6 +73,10 @@ class EventsListener:
                             await self._signal_restart(watcher)
                         elif kind == "incoming":
                             watcher.incoming_event.set()
+                        elif kind == "assignment":
+                            # For the ``assigned`` in the answer, which the
+                            # client records; the watcher reads its own queue.
+                            await self.server.get_incoming(key)
                 if events:
                     await self._sleep(1.0)
             except asyncio.CancelledError:

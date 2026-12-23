@@ -21,7 +21,12 @@ async def heartbeat_loop(
     keys: list[str],
     stop_event: asyncio.Event,
     cookies: CookieAuthTracker | None = None,
+    prober=None,
+    first_beat: asyncio.Event | None = None,
 ) -> None:
+    """``first_beat`` is set once the first heartbeat was answered or failed:
+    its answer says which channels are this worker's, so the watchers start
+    after it."""
     version = app_version()
     built = build_time()
     while not stop_event.is_set():
@@ -30,12 +35,25 @@ async def heartbeat_loop(
         # key in one request, and it answers "is no cookie report a dead cookie
         # or a dead reporter?" for free -- a missing heartbeat is already an
         # alert of its own.
-        await server.post_status(
-            version,
-            built,
-            keys,
-            cookie_state=cookies.state.value if cookies else None,
-            cookie_reason=cookies.reason if cookies else "",
-        )
+        #
+        # Dead cookies also decide which worker gets a channel: the server skips
+        # this one until they are replaced. A transcription provider that is
+        # down is not reported, as only the next stream shows whether it is back.
+        try:
+            cookie_state, cookie_reason = (None, "")
+            if cookies is not None:
+                state, cookie_reason = cookies.reported(prober.poll_jar() if prober is not None else 0)
+                cookie_state = state.value
+            await server.post_status(
+                version,
+                built,
+                keys,
+                cookie_state=cookie_state,
+                cookie_reason=cookie_reason,
+            )
+        except Exception:
+            logger.exception("heartbeat failed; trying again in %.0fs", INTERVAL_SECONDS)
+        if first_beat is not None:
+            first_beat.set()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=INTERVAL_SECONDS)

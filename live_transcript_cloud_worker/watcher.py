@@ -6,6 +6,11 @@ touches them. URL polling is adaptive per URL, jittered base interval,
 scheduled-start awareness, and a long back-off for confirmed-offline URLs,
 so N URLs never sync up into probe bursts the platforms rate-limit.
 
+A channel can be listed by several workers, and the server gives it to one of
+them. While it is another worker's this watcher stands by: it neither probes nor
+captures. A capture whose channel is taken away stops if none of its lines has
+landed; with a line on the server the stream is ours until it ends.
+
 Verdicts come in three grades and the queue rules key on them:
 
 - **trusted**: LIVE, UPCOMING, or a confirmed offline (yt-dlp's "not
@@ -33,6 +38,7 @@ import logging
 import random
 import time
 
+from .assignments import Assignments
 from .capture import capture_stream
 from .capture_timeline import TimelineCapture
 from .config import Config, StreamerConfig
@@ -101,6 +107,7 @@ class ChannelWatcher:
         transcriber: TranscriptionService,
         uploader: MediaUploader,
         stop_event: asyncio.Event,
+        assignments: Assignments | None = None,
     ) -> None:
         self.config = config
         self.streamer = streamer
@@ -110,6 +117,9 @@ class ChannelWatcher:
         self.transcriber = transcriber
         self.uploader = uploader
         self.stop_event = stop_event
+        self.assignments = assignments or Assignments()
+        self._standing_by = False
+        self._pipeline: StreamPipeline | None = None  # the running capture's
         self.restart_event = asyncio.Event()
         self.incoming_event = asyncio.Event()
         self._schedules: dict[str, _UrlSchedule] = {}
@@ -133,7 +143,32 @@ class ChannelWatcher:
     # ------------------------------------------------------------- helpers
 
     def _should_stop(self) -> bool:
-        return self.stop_event.is_set() or self.restart_event.is_set()
+        return self.stop_event.is_set() or self.restart_event.is_set() or self._lost()
+
+    def _lost(self) -> bool:
+        """True when there is nothing here for this worker to do: the channel
+        is another worker's, apart from a stream that has our lines."""
+        if self._pipeline is not None and self._pipeline.refused:
+            return True
+        if self.assignments.assigned(self.streamer.key):
+            return False
+        return self._pipeline is None or not self._pipeline.landed
+
+    def _stand_by(self) -> bool:
+        """Follow the channel being given or taken between captures. Returns
+        whether it is another worker's."""
+        elsewhere = not self.assignments.assigned(self.streamer.key)
+        if elsewhere == self._standing_by:
+            return elsewhere
+        self._standing_by = elsewhere
+        # Start from a clean slate either way: what was known about the URLs
+        # is old by the time the channel comes back.
+        if self._incoming_mode:
+            self._schedules.clear()
+            self.incoming_event.set()
+        else:
+            self._schedules = {url: _UrlSchedule() for url in self._schedules}
+        return elsewhere
 
     def _jittered_interval(self) -> float:
         return self.config.server.channel_polling.interval_seconds + random.uniform(-5, 10)
@@ -315,6 +350,8 @@ class ChannelWatcher:
             return
         self._incoming_failures = 0
         self._last_incoming_refresh = time.time()
+        if self._lost():
+            return  # an empty answer because the channel is not ours, not an empty queue
         known = set(self._schedules)
         current = set(urls)
         for url in current - known:
@@ -421,7 +458,10 @@ class ChannelWatcher:
             media_type = self.streamer.media_type
             self.state.start_new_stream(info.stream_id, info.title, start_time, media_type)
         ok = await self.server.activate(self.streamer.key, info.stream_id, info.title, start_time, media_type)
-        if not ok:
+        if not ok and self._lost():
+            self.state.set_live(False)
+            logger.info("[%s] not capturing %s: another worker has it", self.streamer.key, info.stream_id)
+        elif not ok:
             logger.error(
                 "[%s] activate failed for %s; not capturing (lines would fail too)",
                 self.streamer.key,
@@ -431,12 +471,14 @@ class ChannelWatcher:
 
     async def _run_stream(self, info: StreamInfo) -> bool:
         """Capture one live stream. Returns True when capture actually ran
-        (regardless of how it ended), False when activation failed."""
+        (regardless of how it ended), False when activation failed or the
+        stream turned out to be another worker's."""
         if not await self._activate(info):
             return False
 
         pipeline = StreamPipeline(self.config, self.streamer, self.state, self.server, self.transcriber, self.uploader)
         pipeline_task = asyncio.create_task(pipeline.run())
+        self._pipeline = pipeline
         try:
             await self._capture(info, pipeline.emit)
         finally:
@@ -459,7 +501,15 @@ class ChannelWatcher:
                 # must not outlive it unobserved.
                 pipeline_task.cancel()
                 raise
+            finally:
+                lost = self._lost()
+                self._pipeline = None
 
+        if lost:
+            # Not ours to end: the worker that has it may be capturing it.
+            self.state.set_live(False)
+            logger.info("[%s] left stream %s to another worker", self.streamer.key, info.stream_id)
+            return False
         await self._deactivate(info.stream_id)
         logger.info(
             "[%s] stream %s finished with %d lines",
@@ -546,6 +596,10 @@ class ChannelWatcher:
                         await self._handle_restart()
                         continue
 
+                    if self._stand_by():
+                        await self._sleep_tick()
+                        continue
+
                     if self._incoming_mode and (self.incoming_event.is_set() or self._incoming_fallback_elapsed()):
                         self.incoming_event.clear()
                         await self._refresh_incoming()
@@ -592,7 +646,7 @@ class ChannelWatcher:
                 schedule.next_check = time.time() + self._jittered_interval()
                 return
             captured = await self._run_stream(info)
-            if captured and not self._should_stop() and self._incoming_mode:
+            if captured and not (self.stop_event.is_set() or self.restart_event.is_set()) and self._incoming_mode:
                 # Capture ended on its own. When the stream is really over
                 # the verify probe says so outright (was_live, UserNotLive)
                 # and the queued URL goes now (docs/02) rather than after the
@@ -618,7 +672,14 @@ class ChannelWatcher:
             return
 
         self._schedule_after_probe(schedule, outcome, url)
-        if not self._incoming_mode:
+        if outcome.result is ProbeResult.OFFLINE and self._cookies_degraded_for(url):
+            # If the server knows a stream is live, a worker with working
+            # cookies should have it. It ignores this when nothing is.
+            cookies = self.prober.cookies
+            await self.server.start_failed(
+                self.streamer.key, f"YouTube cookies are {cookies.state.value}: {cookies.reason or outcome.reason}"
+            )
+        if not self._incoming_mode or self._lost():
             return
         incoming = self.config.server.incoming_polling
         if (
@@ -646,15 +707,19 @@ class ChannelWatcher:
             await self._drop_incoming_url(url, f"inconclusive {schedule.inconclusive_count}x")
 
     async def _sleep_tick(self) -> None:
-        """Sleep one tick, waking early for stop/restart/incoming signals."""
+        """Sleep one tick, waking early for stop/restart/incoming signals and
+        when the channel is given or taken."""
+        changed = self.assignments.changed(self.streamer.key)
         waiters = [
             asyncio.create_task(self.stop_event.wait()),
             asyncio.create_task(self.restart_event.wait()),
+            asyncio.create_task(changed.wait()),
         ]
-        if self._incoming_mode:
+        if self._incoming_mode and not self._standing_by:
             waiters.append(asyncio.create_task(self.incoming_event.wait()))
         try:
             await asyncio.wait(waiters, timeout=TICK_SECONDS, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            changed.clear()
             for w in waiters:
                 w.cancel()

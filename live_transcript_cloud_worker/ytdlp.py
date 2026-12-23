@@ -382,7 +382,8 @@ class Prober:
                 cookies_enabled=jar is not None and jar.is_file(),
                 is_youtube=platform_of(url) is Platform.YOUTUBE,
                 stderr=stderr,
-            )
+            ),
+            self.jar_generation,
         )
 
         terse = _terse(stderr)

@@ -9,6 +9,7 @@ import random
 import signal
 
 from . import app_version, build_time
+from .assignments import Assignments
 from .config import Config, check_executables
 from .cookieauth import CookieAuthTracker
 from .events import EventsListener
@@ -23,6 +24,9 @@ from .ytdlp import Prober
 logger = logging.getLogger(__name__)
 
 WATCHER_SHUTDOWN_GRACE = 60.0
+# How long the watchers wait for the first heartbeat's answer, which says which
+# channels are ours.
+FIRST_BEAT_SECONDS = 15.0
 UPLOAD_DRAIN_SECONDS = 30.0
 
 
@@ -44,7 +48,8 @@ async def run_app(config: Config) -> int:
         state.clear_segments_dir()
         state.remove_legacy_dash_files()
 
-    server = ServerClient(config) if config.server.enabled else LocalClient(config)
+    assignments = Assignments()
+    server = ServerClient(config, assignments=assignments) if config.server.enabled else LocalClient(config)
     transcriber = TranscriptionService(config.transcription)
     uploader = MediaUploader(config, server)
     cookies = CookieAuthTracker()
@@ -60,6 +65,10 @@ async def run_app(config: Config) -> int:
         config.server.url if config.server.enabled else "disabled (local mode)",
     )
     if config.server.enabled:
+        if config.server.worker_name:
+            logger.info("this worker is %r on the server", config.server.worker_name)
+        else:
+            logger.warning("server.worker_name is not set; set it on every worker before two of them list the same channel")
         version = await server.server_version()
         if version:
             logger.info("server reports version=%s buildTime=%s", version.get("version"), version.get("buildTime"))
@@ -69,16 +78,22 @@ async def run_app(config: Config) -> int:
     uploader.start()
     uploader.rescan(states)
 
-    watchers = {s.key: ChannelWatcher(config, s, states[s.key], server, prober, transcriber, uploader, stop_event) for s in streamers}
+    watchers = {
+        s.key: ChannelWatcher(config, s, states[s.key], server, prober, transcriber, uploader, stop_event, assignments) for s in streamers
+    }
 
+    first_beat = asyncio.Event()
     background: list[asyncio.Task] = [
-        asyncio.create_task(heartbeat_loop(server, list(watchers), stop_event, cookies), name="heartbeat"),
+        asyncio.create_task(heartbeat_loop(server, list(watchers), stop_event, cookies, prober, first_beat), name="heartbeat"),
     ]
     if config.server.enabled:
         listener = EventsListener(config, server, watchers, stop_event)
         background.append(asyncio.create_task(listener.run(), name="events"))
     for task in background:
         _observe(task)
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(first_beat.wait(), timeout=FIRST_BEAT_SECONDS)
 
     watcher_tasks = []
     for key, watcher in watchers.items():
